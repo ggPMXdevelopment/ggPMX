@@ -1,5 +1,36 @@
 
 
+#' Filter augPred finegrid data to a single endpoint
+#' @noRd
+filter_nlmixr_finegrid <- function(finegrid, fg_dvid, dvid, endpoint, fit, input) {
+  if (is.null(finegrid) || is.null(endpoint) || !(fg_dvid %in% names(finegrid))) {
+    return(finegrid)
+  }
+  fg_vals <- as.character(finegrid[[fg_dvid]])
+  if (endpoint$code %in% fg_vals) {
+    return(finegrid[as.character(get(fg_dvid)) == endpoint$code])
+  }
+  pred_df <- tryCatch(fit$ui$predDf, error = function(e) NULL)
+  if (is.data.frame(pred_df) && all(c("cond", "dvid", "cmt") %in% names(pred_df))) {
+    key_col <- if (!is.null(dvid) && tolower(dvid) == "cmt") "cmt" else "dvid"
+    matched <- as.character(pred_df$cond[as.character(pred_df[[key_col]]) == endpoint$code])
+    if (length(matched) > 0L && any(matched %in% fg_vals)) {
+      return(finegrid[as.character(get(fg_dvid)) %in% matched])
+    }
+  }
+  if ("CMT" %in% names(input)) {
+    cmts <- unique(as.character(input$CMT))
+    if (length(cmts) > 0L && any(cmts %in% fg_vals)) {
+      return(finegrid[as.character(get(fg_dvid)) %in% cmts])
+    }
+  }
+  if (length(unique(fg_vals)) <= 1L) {
+    return(finegrid)
+  }
+  NULL
+}
+
+
 #' Creates pmx controller from  an nlimxr fit object
 #'
 #' @param fit nlmixr object
@@ -37,6 +68,9 @@ pmx_nlmixr <- function(fit, dvid, conts, cats, strats, endpoint, settings, vpc =
   strats <- if (missing(strats)) "" else strats
   dvid <- if (missing(dvid)) ifelse(any(names(fit) == "CMT"), "CMT", "") else dvid
   endpoint <- if (missing(endpoint)) NULL else endpoint
+  if (!is.null(endpoint) && is.atomic(endpoint)) {
+    endpoint <- pmx_endpoint(code = as.character(endpoint))
+  }
   if (missing(settings)) settings <- pmx_settings()
   if (!inherits(settings, "pmxSettingsClass")) {
     settings <- pmx_settings()
@@ -48,6 +82,7 @@ pmx_nlmixr <- function(fit, dvid, conts, cats, strats, endpoint, settings, vpc =
       fit <- fitN
     }
   }
+  fg_dvid <- if (is.null(dvid) || !nzchar(dvid) || dvid %in% c("ID", "TIME", "PRED", "IPRED", "DV")) "DVID" else dvid
   finegrid <- try(invisible(nlme::augPred(fit)), silent = TRUE)
   if (inherits(finegrid, "try-error")) {
     message(paste0("Error creating finegrid: ", attr(finegrid, "condition")$message))
@@ -55,10 +90,10 @@ pmx_nlmixr <- function(fit, dvid, conts, cats, strats, endpoint, settings, vpc =
   } else {
     class(finegrid$values) <- "double"
     finegrid <- dcast(setDT(finegrid), id + time + Endpoint ~ ind, value.var = "values", fun.aggregate=mean)
-    setnames(finegrid,
-             c("id", "time", "Endpoint","Population", "Individual", "Observed"),
-             c("ID", "TIME", ifelse(dvid == "", "DVID", ""), "PRED", "IPRED", "DV")
-             )
+    fg_old <- c("id", "time", "Endpoint", "Population", "Individual", "Observed")
+    fg_new <- c("ID", "TIME", fg_dvid, "PRED", "IPRED", "DV")
+    present <- fg_old %in% names(finegrid)
+    setnames(finegrid, fg_old[present], fg_new[present])
   }
 
 
@@ -85,17 +120,19 @@ pmx_nlmixr <- function(fit, dvid, conts, cats, strats, endpoint, settings, vpc =
     OMEGA = sqrt(as.vector(domega))
   )
 
-  ## nlmixr ID datasets are actually factors.  Merging by ID with the
-  ## original dataset is risky.
-  FIT <- as.data.frame(fit)
-  FIT$ID <- paste(FIT$ID)
-  FIT <- data.table(FIT)
+  # use the fit DV because it simulates censoring
+  # $fitMergeInner prefers the DV from the fit, so preserve it here
+  input <- fit$fitMergeInner
+  # if it hasn't been implemented use dataMergeInner instead
+  if (is.null(input)) input <- fit$dataMergeInner
+  if (is.null(input)) input <- as.data.frame(fit)
+  input <- as.data.table(input)
 
   if (!is.null(endpoint)) {
-    if (!is.null(dvid) && dvid %in% names(FIT)) {
+    if (!is.null(dvid) && nzchar(dvid) && dvid %in% names(input)) {
       rr <- dvid
-      FIT <- FIT[get(rr) == endpoint$code]
-      if (!nrow(FIT)) {
+      input <- input[get(rr) == endpoint$code]
+      if (!nrow(input)) {
         msg <- sprintf("No observations data for endpoint %s\n", endpoint$code)
         stop(msg)
       }
@@ -105,25 +142,17 @@ pmx_nlmixr <- function(fit, dvid, conts, cats, strats, endpoint, settings, vpc =
 
       stop(msg)
     }
-  }
-  else {
-    if (!is.null(dvid) && dvid %in% names(FIT)) {
-      rr <- dvid
-      ends <- unique(FIT[, get(rr)])
-      if (length(ends) > 1) {
-        msg <- sprintf("Observation data contains multiple endpoints %s. \n ", paste(ends, collapse = " ; "))
-        msg <- paste(msg, "Please select a single endpoint to continue.")
+  } else if (!is.null(dvid) && nzchar(dvid) && dvid %in% names(input)) {
+    rr <- dvid
+    ends <- unique(input[, get(rr)])
+    if (length(ends) > 1) {
+      msg <- sprintf("Observation data contains multiple endpoints %s. \n ", paste(ends, collapse = " ; "))
+      msg <- paste(msg, "Please select a single endpoint to continue.")
 
-        stop(msg)
-      }
+      stop(msg)
     }
   }
-  # use the fit DV because it simulates censoring
-  # $fitMergeInner prefers the DV from the fit, so preserve it here
-  input <- fit$fitMergeInner
-  # if it hasn't been implemented use dataMergeInner instead
-  if (is.null(input)) input <- fit$dataMergeInner
-  input <- as.data.table(input)
+  finegrid <- filter_nlmixr_finegrid(finegrid, fg_dvid, dvid, endpoint, fit, input)
   for (v in conts) {
     if (v != "") {
       class(input[[v]]) <- "double"
